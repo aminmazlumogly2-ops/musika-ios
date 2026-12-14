@@ -1,0 +1,4 @@
+build/
+Musika.xcodeproj/
+*.ipa
+.DS_Store

@@ -1,0 +1,73 @@
+name: Build Musika IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Sources/**'
+      - 'project.yml'
+      - '.github/workflows/build-ipa.yml'
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          LATEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          echo "Xcode: $LATEST"; sudo xcode-select -s "$LATEST/Contents/Developer"
+          xcodebuild -version
+          echo "Available iOS SDKs:"; xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Clamp deployment target to available SDK (iOS 27 when present)
+        run: |
+          SDK=$(xcodebuild -showsdks 2>/dev/null | grep -o 'iphoneos[0-9.]*' | head -1 | sed 's/iphoneos//')
+          echo "iPhoneOS SDK: $SDK"
+          # project.yml targets iOS 27; if the runner SDK is older, lower to match so the build succeeds.
+          if [ -n "$SDK" ]; then
+            ver=$(echo "$SDK" | cut -d. -f1)
+            if [ "$ver" -lt 27 ]; then
+              echo "SDK < 27 -> clamping deployment target to $SDK"
+              sed -i '' "s/iOS: \"27.0\"/iOS: \"$SDK\"/; s/IPHONEOS_DEPLOYMENT_TARGET: \"27.0\"/IPHONEOS_DEPLOYMENT_TARGET: \"$SDK\"/" project.yml
+            fi
+          fi
+          grep -n 'DEPLOYMENT_TARGET\|iOS:' project.yml || true
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild \
+            -project Musika.xcodeproj \
+            -scheme Musika \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            clean build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload artifacts
+          cp -R "build/Build/Products/Release-iphoneos/Musika.app" Payload/
+          test -d Payload/Musika.app || { echo "Musika.app missing - listing:"; find build -maxdepth 4; exit 1; }
+          test -f Payload/Musika.app/Assets.car || echo "WARN: Assets.car not in app bundle"
+          zip -r -y artifacts/Musika.ipa Payload
+          echo "IPA contents:"; zipinfo -1 artifacts/Musika.ipa | head -30
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Musika-ipa
+          path: artifacts/Musika.ipa
+          retention-days: 7

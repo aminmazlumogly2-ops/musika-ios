@@ -1,0 +1,36 @@
+name: Musika
+options:
+  bundleIdPrefix: com.musika
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "27.0"
+
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: com.musika.player
+    PRODUCT_NAME: Musika
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    INFOPLIST_FILE: Sources/Info.plist
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_IDENTITY: ""
+
+targets:
+  Musika:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    resources:
+      - path: Sources/Assets.xcassets
+        type: folder
+    settings:
+      base:
+        INFOPLIST_FILE: Sources/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.musika.player
+        PRODUCT_NAME: Musika
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
