@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 struct MusikaApp: App {
@@ -42,9 +43,22 @@ struct RootView: View {
         .onChange(of: audio.current?.id) { _, newID in
             if let id = newID { libraryMarkPlayed(id) }
         }
+        .onOpenURL { url in handleDeepLink(url) }
     }
     @EnvironmentObject private var library: LibraryStore
     private func libraryMarkPlayed(_ id: String) { library.markPlayed(id) }
+
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme == "musicapp", let q = DeepLink.query(from: url), !q.isEmpty else { return }
+        Task {
+            let found = (try? await Catalog.searchSongs(query: q, limit: 20)) ?? []
+            guard !found.isEmpty else { return }
+            await MainActor.run {
+                library.add(found)
+                audio.playQueue(found, startAt: 0)
+            }
+        }
+    }
 }
 
 // MARK: - Library
@@ -56,6 +70,10 @@ struct LibraryView: View {
     @State private var showNew = false
     @State private var importText = ""
     @State private var showImport = false
+    @State private var showFileImporter = false
+    @State private var showBackupImporter = false
+    @State private var showBackupExporter = false
+    @State private var backupData: Data?
 
     var body: some View {
         NavigationStack {
@@ -71,6 +89,17 @@ struct LibraryView: View {
                     }
                     Button { showImport = true } label: {
                         Label("Импорт по ссылке", systemImage: "link")
+                    }
+                    Button { showFileImporter = true } label: {
+                        Label("Импорт аудио-файлов", systemImage: "doc.badge.plus")
+                    }
+                    Button {
+                        if let d = library.exportBackupJSON() { backupData = d; showBackupExporter = true }
+                    } label: {
+                        Label("Экспорт бэкапа", systemImage: "square.and.arrow.up")
+                    }
+                    Button { showBackupImporter = true } label: {
+                        Label("Восстановить из бэкапа", systemImage: "square.and.arrow.down")
                     }
                 }
                 if !library.recentTracks.isEmpty {
@@ -106,6 +135,23 @@ struct LibraryView: View {
                 TextField("https://…", text: $importText)
                 Button("Отмена", role: .cancel) {}
                 Button("Импорт") { importPlaylist() }
+            }
+            .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.audio, .mp3, .mpeg4Audio], allowsMultipleSelection: true) { result in
+                guard let urls = try? result.get() else { return }
+                for u in urls {
+                    let accessible = u.startAccessingSecurityScopedResource()
+                    defer { if accessible { u.stopAccessingSecurityScopedResource() } }
+                    if let t = AudioImporter.importFile(u) { library.add([t]) }
+                }
+            }
+            .fileImporter(isPresented: $showBackupImporter, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+                guard let url = (try? result.get())?.first else { return }
+                let accessible = url.startAccessingSecurityScopedResource()
+                defer { if accessible { url.stopAccessingSecurityScopedResource() } }
+                if let d = try? Data(contentsOf: url) { _ = library.importBackupJSON(d) }
+            }
+            .sheet(isPresented: $showBackupExporter) {
+                if let d = backupData { BackupShareView(data: d) }
             }
         }
     }
@@ -187,6 +233,7 @@ struct BrowseView: View {
     @EnvironmentObject var library: LibraryStore
     @State private var chart: [Track] = []
     @State private var loading = true
+    @State private var concerts: [MBEvent] = []
 
     var body: some View {
         NavigationStack {
@@ -196,6 +243,32 @@ struct BrowseView: View {
                         ForEach(Array(library.recentTracks.prefix(10))) { t in
                             TrackRow(track: t, isCurrent: t.id == audio.current?.id,
                                      onTap: { play(library.recentTracks, t) })
+                        }
+                    }
+                }
+                if !library.tasteTracks.isEmpty {
+                    Section("Моя волна") {
+                        ForEach(Array(library.tasteTracks.prefix(10))) { t in
+                            TrackRow(track: t, isCurrent: t.id == audio.current?.id,
+                                     onTap: { play(library.tasteTracks, t) },
+                                     onPlayNext: { audio.playNextInQueue(t) },
+                                     onAddToQueue: { audio.appendToQueue(t) },
+                                     onDownload: { downloadTrack(t) })
+                            .contextMenu {
+                                Button(library.favorites.contains(t.id) ? "Убрать из избранного" : "В избранное", systemImage: "heart") { library.toggleFavorite(t.id) }
+                                Button("Не предлагать", systemImage: "eye.slash") { library.toggleBan(t.id) }
+                            }
+                        }
+                    }
+                }
+                if !concerts.isEmpty {
+                    Section("Концерты ваших исполнителей") {
+                        ForEach(concerts) { e in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(e.name ?? "Концерт").font(.subheadline.weight(.medium)).lineLimit(1)
+                                Text([e.date, e.area?.name].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -216,11 +289,22 @@ struct BrowseView: View {
                 }
             }
             .navigationTitle("Обзор")
-            .task { await loadChart() }
-            .refreshable { await loadChart() }
+            .task { await loadChart(); await loadConcerts() }
+            .refreshable { await loadChart(); await loadConcerts() }
         }
     }
 
+    private func loadConcerts() async {
+        // shortcut: только топ-3 исполнителей из истории, 1 req/s к MusicBrainz соблюдаем паузами
+        let artists = Array(Set(library.tasteTracks.map(\.artist))).prefix(3)
+        var out: [MBEvent] = []
+        for a in artists {
+            guard let mbid = await ConcertsAPI.artistMBID(name: a) else { continue }
+            out += await ConcertsAPI.events(forArtistMBID: mbid)
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+        }
+        await MainActor.run { concerts = Array(out.prefix(10)) }
+    }
     private func loadChart() async {
         loading = true
         if let c = try? await Catalog.chartSongs() {

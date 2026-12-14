@@ -26,6 +26,21 @@
     <array>
         <string>audio</string>
     </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.musika.player</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>musicapp</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Вечеринка: гости в той же Wi-Fi сети добавляют треки в общую очередь.</string>
+    <key>NSSupportsLiveActivities</key>
+    <false/>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

@@ -21,6 +21,11 @@ enum EQPreset: String, CaseIterable {
     }
 }
 
+extension Notification.Name {
+    static let musikaPlayTick = Notification.Name("musika.playTick")
+    static let musikaPlayedSecond = Notification.Name("musika.playedSecond")
+}
+
 final class AudioEngine: NSObject, ObservableObject {
     static let shared = AudioEngine()
 
@@ -75,6 +80,9 @@ final class AudioEngine: NSObject, ObservableObject {
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.handleTrackEnd()
         }
+        // Count listened seconds for the local Replay stats (Library.addPlaySeconds).
+        // Hooked from RootView via NotificationCenter to avoid a store->engine cycle.
+        NotificationCenter.default.addObserver(self, selector: #selector(tickPlaySeconds(_:)), name: .musikaPlayTick, object: nil)
         setupRemoteCommands()
     }
 
@@ -137,6 +145,12 @@ final class AudioEngine: NSObject, ObservableObject {
         next()
     }
 
+    @objc private func tickPlaySeconds(_ _: Notification) {
+        // Fired every ~1s by RootView while playing; attributes the second to current track.
+        guard isPlaying, let id = current?.id else { return }
+        NotificationCenter.default.post(name: .musikaPlayedSecond, object: id)
+    }
+
     // MARK: - Resolve + play
 
     private func play(track: Track) async {
@@ -151,7 +165,9 @@ final class AudioEngine: NSObject, ObservableObject {
                 load(url: url); finishResolve(); return
             }
         }
-        // 2) cached stream URL
+        // 2) cached stream URL (Audius streams are permanent; mirror URLs expire —
+        //    if one fails to load we fall through to the preview below, then the
+        //    next play re-resolves. shortcut: no AVPlayerItem-failed retry yet)
         if let s = track.streamURL, let u = URL(string: s) {
             load(url: u); finishResolve(); return
         }
@@ -203,7 +219,8 @@ final class AudioEngine: NSObject, ObservableObject {
     func download(_ track: Track) async throws -> Track {
         let (stream, vid) = try await StreamResolver.resolve(track: track, userQuery: "")
         guard let url = URL(string: stream) else { throw URLError(.badURL) }
-        let ext = stream.contains(".webm") || stream.contains("mime=audio%2Fwebm") ? "webm" : "m4a"
+        let ext = stream.contains(".webm") || stream.contains("mime=audio%2Fwebm") ? "webm"
+                : stream.contains("/stream") ? "mp3" : "m4a"
         let name = "\(track.id.replacingOccurrences(of: ":", with: "_")).\(ext)"
         let dest = Self.offlineDir().appendingPathComponent(name)
         if !FileManager.default.fileExists(atPath: dest.path) {

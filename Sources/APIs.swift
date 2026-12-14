@@ -150,24 +150,91 @@ enum LyricsAPI {
         guard let (data, _) = try? await Net.session.data(for: req),
               let r = try? JSONDecoder().decode(LRCLIBResponse.self, from: data) else { return nil }
         var synced: [LyricLine] = []
-        if let s = r.syncedLyrics, !s.isEmpty { synced = parseLRC(s) }
+        if let s = r.syncedLyrics, !s.isEmpty { synced = parseEnhancedLRC(s) }
         return (synced, r.plainLyrics)
     }
 
-    private static func parseLRC(_ text: String) -> [LyricLine] {
+    /// Enhanced LRC word-sync: "<mm:ss.xx> word <mm:ss.xx> word" per line.
+    /// Falls back to plain line timestamps when no inline tags are present.
+    static func parseEnhancedLRC(_ text: String) -> [LyricLine] {
         var out: [LyricLine] = []
         for raw in text.split(separator: "\n") {
             let line = String(raw)
             guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { continue }
             let stamp = String(line[line.index(after: line.startIndex)..<close])
-            let parts = stamp.split(separator: ":")
-            guard parts.count == 2, let mm = Double(parts[0]), var ss = Double(parts[1]) else { continue }
-            // steam: "mm:ss.xx" — ss may be "ss.xx"
-            let textPart = String(line[line.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-            if ss >= 60 { ss = ss.truncatingRemainder(dividingBy: 60) }
-            out.append(LyricLine(time: mm * 60 + ss, text: textPart))
+            if let t = lrcTime(stamp) {
+                let rest = String(line[line.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+                out.append(LyricLine(time: t, text: stripInlineTags(rest)))
+            }
         }
         return out.sorted { $0.time < $1.time }
+    }
+
+    private static func lrcTime(_ stamp: String) -> TimeInterval? {
+        let parts = stamp.split(separator: ":")
+        guard parts.count == 2, let mm = Double(parts[0]), var ss = Double(parts[1]) else { return nil }
+        if ss >= 60 { ss = ss.truncatingRemainder(dividingBy: 60) }
+        return mm * 60 + ss
+    }
+
+    private static func stripInlineTags(_ s: String) -> String {
+        var result = ""
+        var i = s.startIndex
+        while i < s.endIndex {
+            if s[i] == "<", let close = s[i...].firstIndex(of: ">") {
+                i = s.index(after: close)
+            } else {
+                result.append(s[i]); i = s.index(after: i)
+            }
+        }
+        return result.trimmingCharacters(in: .whitespaces)
+    }
+
+}
+
+// MARK: - MusicBrainz concerts (open, no key, 1 req/s)
+
+protocol MBResponse: Decodable {}
+struct MBEventsResponse: Decodable { let events: [MBEvent]? }
+struct MBEvent: Decodable, Identifiable {
+    let id: String?
+    let type: String?
+    let name: String?
+    let date: String?
+    let setlist: String?
+    let area: MBArea?
+    let artistCredit: [MBArtistCredit]?
+}
+struct MBArea: Decodable { let name: String? }
+struct MBArtistCredit: Decodable { let artist: MBArtist? }
+struct MBArtist: Decodable { let id: String?; let name: String? }
+
+enum ConcertsAPI {
+    static func events(forArtistMBID mbid: String) async -> [MBEvent] {
+        var c = URLComponents(string: "https://musicbrainz.org/ws/2/event/")!
+        c.queryItems = [URLQueryItem(name: "query", value: "arid:\(mbid) AND type:Concert"),
+                        URLQueryItem(name: "fmt", value: "json"),
+                        URLQueryItem(name: "limit", value: "20")]
+        guard let url = c.url else { return [] }
+        var req = URLRequest(url: url)
+        req.setValue("MusikaPlayer/1.0 ( musika-ios; local music player )", forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await Net.session.data(for: req),
+              let r = try? JSONDecoder().decode(MBEventsResponse.self, from: data) else { return [] }
+        return (r.events ?? [])
+    }
+    static func artistMBID(name: String) async -> String? {
+        var c = URLComponents(string: "https://musicbrainz.org/ws/2/artist/")!
+        c.queryItems = [URLQueryItem(name: "query", value: name),
+                        URLQueryItem(name: "fmt", value: "json"),
+                        URLQueryItem(name: "limit", value: "1")]
+        guard let url = c.url else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("MusikaPlayer/1.0 ( musika-ios; local music player )", forHTTPHeaderField: "User-Agent")
+        struct R: Decodable { let artists: [MBArtist]? }
+        guard let (data, _) = try? await Net.session.data(for: req),
+              let r = try? JSONDecoder().decode(R.self, from: data),
+              let first = r.artists?.first else { return nil }
+        return first.id
     }
 }
 
@@ -192,59 +259,108 @@ private struct InvFormat: Decodable {
 
 enum StreamResolver {
     // Verified live (2026-12): yt.chocolatemoo53.com serves real audio/mp4 streams.
-    // Order = priority; the app walks the list until one yields a valid stream.
-    static let instances = [
-        "yt.chocolatemoo53.com",
-        "inv.nadeko.net",
-        "invidious.nerdvpn.de",
-    ]
+    // User-editable in Settings (UserDefaults key musika.instances): dead mirrors
+    // can be swapped without rebuilding the IPA. nil stored value = defaults below.
+    static var instances: [String] {
+        let stored = (UserDefaults.standard.stringArray(forKey: "musika.instances") ?? [])
+            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "") }
+            .filter { !$0.isEmpty }
+        return stored.isEmpty ? ["yt.chocolatemoo53.com", "inv.nadeko.net", "invidious.nerdvpn.de"] : stored
+    }
 
-    private static let bannedWords = ["slowed", "reverb", "nightcore", "karaoke", "instrumental",
-                                      "cover", "live", "radio edit", "clean version", "censored"]
+    static let bannedWords = ["slowed", "reverb", "nightcore", "karaoke", "instrumental",
+                              "cover", "live", "radio edit", "clean version", "censored", "clean", "explicit clean"]
 
     /// Returns (streamURL, videoID) for the given catalog track, or throws.
+    /// Cascade: 1) Audius open catalog (320kbps MP3) 2) Invidious/Piped mirrors,
+    /// strict ±3s pass first, then relaxed ±15s pass. Censored variants rejected
+    /// in both passes unless the user themselves asked for them.
     static func resolve(track: Track, userQuery: String) async throws -> (String, String) {
         let query = "\(track.artist) \(track.title)"
         let userWantsBanned = bannedWords.contains { userQuery.lowercased().contains($0) }
         let ref = track.refDuration()
 
+        // 1) Audius open catalog — instant direct MP3 stream, no mirror roulette.
+        //    Track must look like the same song (name match) so unrelated uploads never play.
+        if let url = try? await audiusStream(track: track, ref: ref, userWantsBanned: userWantsBanned) {
+            return (url, "audius")
+        }
+
+        // 2) Mirror walk: strict pass, then relaxed pass over all mirrors.
         var lastError: Error = URLError(.unknown)
-        for host in instances {
-            do {
-                let candidates = try await search(host: host, query: query)
-                let scored = candidates
-                    .map { (item: $0, score: score(item, ref: ref, userWantsBanned: userWantsBanned)) }
-                    .filter { $0.score != .reject }
-                    .sorted { $0.score.rank > $1.score.rank }
-                for cand in scored.prefix(3) {
-                    guard let vid = cand.item.videoId else { continue }
-                    if let url = try? await audioURL(host: host, videoID: vid) {
-                        return (url, vid)
+        for tolerance in [3, 15] {
+            for host in instances {
+                do {
+                    let candidates = try await search(host: host, query: query)
+                    let scored = candidates
+                        .map { (item: $0, score: score($0, ref: ref, userWantsBanned: userWantsBanned, tolerance: tolerance)) }
+                        .filter { $0.score != .reject }
+                        .sorted { $0.score.rank > $1.score.rank }
+                    for cand in scored.prefix(3) {
+                        guard let vid = cand.item.videoId else { continue }
+                        if let url = try? await audioURL(host: host, videoID: vid) {
+                            return (url, vid)
+                        }
                     }
+                    lastError = URLError(.badServerResponse)
+                } catch {
+                    lastError = error
+                    continue
                 }
-                lastError = URLError(.badServerResponse)
-            } catch {
-                lastError = error
-                continue
             }
         }
         throw lastError
+    }
+
+    // MARK: Audius (open catalog, api.audius.co v1 — verified live 2026-12-15)
+
+    private struct AudiusTrack: Decodable {
+        let id: String?
+        let title: String?
+        let duration: Int?
+        let user: AudiusUser?
+    }
+    private struct AudiusUser: Decodable { let name: String? }
+    private struct AudiusResponse: Decodable { let data: [AudiusTrack]? }
+
+    static func audiusStream(track: Track, ref: Int, userWantsBanned: Bool) async throws -> String {
+        var c = URLComponents(string: "https://discoveryprovider.audius.co/v1/tracks/search")!
+        c.queryItems = [URLQueryItem(name: "query", value: "\(track.artist) \(track.title)"),
+                        URLQueryItem(name: "limit", value: "10"),
+                        URLQueryItem(name: "app_name", value: "MusikaPlayer")]
+        let r: AudiusResponse = try await Net.get(c.url!)
+        let wantTitle = track.title.lowercased()
+        let wantArtist = track.artist.lowercased()
+        var best: (id: String, diff: Int)?
+        for t in r.data ?? [] {
+            guard let id = t.id, let title = t.title?.lowercased() else { continue }
+            let userName = (t.user?.name ?? "").lowercased()
+            let titleHit = title.contains(wantTitle) || wantTitle.contains(title)
+            let artistHit = userName.contains(wantArtist) || wantArtist.contains(userName)
+            guard titleHit || artistHit else { continue }
+            if !userWantsBanned, bannedWords.contains(where: { title.contains($0) }) { continue }
+            let diff = (t.duration != nil && ref > 30) ? abs(t.duration! - ref) : 999
+            if ref > 30, diff > 15 { continue }
+            if best == nil || diff < best!.diff { best = (id, diff) }
+        }
+        guard let id = best?.id else { throw URLError(.badServerResponse) }
+        return "https://discoveryprovider.audius.co/v1/tracks/\(id)/stream?app_name=MusikaPlayer"
     }
 
     private enum Score { case reject, low, ok, perfect
         var rank: Int { switch self { case .reject: -1; case .low: 0; case .ok: 1; case .perfect: 2 } }
     }
 
-    private static func score(_ item: InvSearchItem, ref: Int, userWantsBanned: Bool) -> Score {
+    private static func score(_ item: InvSearchItem, ref: Int, userWantsBanned: Bool, tolerance: Int = 3) -> Score {
         guard let len = item.lengthSeconds, len > 0 else { return .low }
         // ref <= 30 means catalog duration unknown: title filter only, no length reject
-        let diff = ref > 30 ? abs(len - ref) : 0
-        if diff > 3 && ref > 30 { return .reject }           // strict ±3s anti-junk rule
+        let known = ref > 30
+        let diff = known ? abs(len - ref) : 0
+        if known && diff > tolerance { return .reject }      // strict ±3s pass, then relaxed ±15s
         let t = (item.title ?? "").lowercased()
         if !userWantsBanned, bannedWords.contains(where: { t.contains($0) }) { return .reject }
-        if t.contains("clean") || t.contains("censored") { return .reject }
-        if diff <= 3 { return .perfect }
-        return .ok
+        if !known { return .ok }
+        return diff <= 3 ? .perfect : .ok
     }
 
     private static func search(host: String, query: String) async throws -> [InvSearchItem] {

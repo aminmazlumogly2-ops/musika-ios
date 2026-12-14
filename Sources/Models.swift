@@ -35,3 +35,13 @@ struct LyricLine: Identifiable {
     var text: String
     var time1000: Int { Int(time * 1000) }
 }
+
+extension Track {
+    /// Local-file import: stable id from file name so reimports dedupe.
+    static func imported(fileName: String, title: String, artist: String, duration: TimeInterval) -> Track {
+        var t = Track(id: "file:\(fileName)", title: title, artist: artist,
+                      duration: duration, localFileName: fileName)
+        t.addedAt = Date()
+        return t
+    }
+}

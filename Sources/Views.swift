@@ -242,11 +242,11 @@ struct FullPlayerView: View {
                 }
                 .padding(.horizontal, 28)
 
-                HStack(spacing: 20) {
-                    Button { loadLyrics() } label: {
+                HStack(spacing: 12) {
+                    Button(action: loadLyrics) {
                         Label(showLyrics ? "Обложка" : "Текст", systemImage: "quote.bubble")
                             .font(.footnote.weight(.medium))
-                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
                             .background(.ultraThinMaterial).clipShape(Capsule())
                     }
                     Menu {
@@ -256,12 +256,30 @@ struct FullPlayerView: View {
                             }
                         }
                     } label: {
-                        Label("Эквалайзер: \(audio.eqPreset.rawValue)", systemImage: "slider.vertical.3")
+                        Label("EQ: \(audio.eqPreset.rawValue)", systemImage: "slider.vertical.3")
                             .font(.footnote.weight(.medium))
-                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
                             .background(.ultraThinMaterial).clipShape(Capsule())
                     }
-                    .foregroundStyle(.white)
+                    Button { haptics.enabled.toggle() } label: {
+                        Label("Haptics", systemImage: "waveform.path.ecg")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.ultraThinMaterial).clipShape(Capsule())
+                            .foregroundStyle(haptics.enabled ? Color.accentColor : .white)
+                    }
+                    Button { presentParty = true } label: {
+                        Label("Вечеринка", systemImage: "qrcode")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.ultraThinMaterial).clipShape(Capsule())
+                    }
+                    Button { presentCar = true } label: {
+                        Label("Авто", systemImage: "car.fill")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.ultraThinMaterial).clipShape(Capsule())
+                    }
                 }
                 .padding(.vertical, 14)
                 .padding(.bottom, 20)
@@ -275,10 +293,19 @@ struct FullPlayerView: View {
         .sheet(isPresented: $showQueue) {
             QueueView(audio: audio)
         }
+        .sheet(isPresented: $presentParty) {
+            PartyView(audio: audio)
+        }
+        .fullScreenCover(isPresented: $presentCar) {
+            CarModeView(audio: audio)
+        }
         .onAppear { loadLyrics() }
         .onChange(of: audio.current?.id) { _, _ in loadLyrics() }
     }
 
+    @State private var presentParty = false
+    @State private var presentCar = false
+    @ObservedObject private var haptics = HapticsEngine.shared
     @AppStorage("deviceVolume") private var volume: Double = 0.7
 
     private func loadLyrics() {
@@ -294,18 +321,45 @@ struct FullPlayerView: View {
     }
 }
 
+enum LyricsMode: String, CaseIterable { case original = "Оригинал"; case translation = "Перевод"; case transliteration = "Транслит" }
+
 struct LyricsView: View {
     let lines: [LyricLine]
     let plain: String?
     let currentTime: TimeInterval
+    @State private var mode: LyricsMode = .original
+    @State private var translated: [String] = []
+
+    private var displayLines: [LyricLine] {
+        switch mode {
+        case .original: return lines
+        case .transliteration: return lines.map { LyricLine(time: $0.time, text: LyricsTranslator.transliterate($0.text)) }
+        case .translation:
+            guard !translated.isEmpty else { return lines }
+            return lines.enumerated().map { i, l in LyricLine(time: l.time, text: translated.indices.contains(i) ? translated[i] : l.text) }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if !lines.isEmpty {
+            Picker("Режим текста", selection: $mode) {
+                ForEach(LyricsMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 28).padding(.top, 8)
+            .onChange(of: mode) { _, m in
+                guard m == .translation, translated.isEmpty else { return }
+                Task {
+                    if let t = await LyricsTranslator.translateLines(lines.map(\.text), target: Locale(identifier: "ru")) {
+                        await MainActor.run { translated = t }
+                    }
+                }
+            }
+            if !displayLines.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(lines) { line in
+                            ForEach(displayLines) { line in
                                 let active = abs(line.time - currentTime) < 2.5 || (line.time <= currentTime && isNext(line))
                                 Text(line.text.isEmpty ? "♪" : line.text)
                                     .font(.title3.weight(active ? .bold : .regular))
@@ -316,7 +370,7 @@ struct LyricsView: View {
                         .padding(.horizontal, 28).padding(.vertical, 20)
                     }
                     .onChange(of: currentTime) { _, t in
-                        if let cur = lines.last(where: { $0.time <= t + 0.3 }) {
+                        if let cur = displayLines.last(where: { $0.time <= t + 0.3 }) {
                             withAnimation(.easeInOut(duration: 0.4)) { proxy.scrollTo(cur.id, anchor: .center) }
                         }
                     }
@@ -333,8 +387,8 @@ struct LyricsView: View {
         }
     }
     private func isNext(_ line: LyricLine) -> Bool {
-        guard let i = lines.firstIndex(where: { $0.id == line.id }) else { return false }
-        let prevTime = i > 0 ? lines[i - 1].time : -1
+        guard let i = displayLines.firstIndex(where: { $0.id == line.id }) else { return false }
+        let prevTime = i > 0 ? displayLines[i - 1].time : -1
         return line.time >= currentTime && prevTime <= currentTime
     }
 }
