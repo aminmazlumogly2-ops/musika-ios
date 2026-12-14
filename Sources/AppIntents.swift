@@ -8,6 +8,7 @@ import SwiftUI
 struct PlayMusicIntent: AppIntent {
     static var title: LocalizedStringResource = "Играть музыку"
     static var description = IntentDescription("Найти трек и начать воспроизведение")
+    static var openAppWhenRun = true
 
     @Parameter(title: "Запрос") var query: String
 
@@ -16,7 +17,6 @@ struct PlayMusicIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        openAppWhenRun = true
         // Поиск открывает приложение — RootView подхватит запрос через onOpenURL нельзя из intent,
         // поэтому сразу играем здесь (процесс приложения поднят интентом).
         let results = (try? await Catalog.searchSongs(query: query, limit: 10)) ?? []
@@ -32,7 +32,7 @@ struct PlayMusicIntent: AppIntent {
 struct AppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
-            intent: PlayMusicIntent(query: ""),
+            intent: PlayMusicIntent(query: .init("")),
             phrases: [
                 "Играть \(\.$query) в \(.applicationName)",
                 "Включи \(\.$query) в \(.applicationName)"

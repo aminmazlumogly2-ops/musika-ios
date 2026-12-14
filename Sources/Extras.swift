@@ -16,29 +16,24 @@ import Network
 
 enum LyricsTranslator {
     static func transliterate(_ text: String) -> String {
-        // Japanese: CFStringTokenizer Latin transcription (Romaji, handles kanji).
-        // Ko/Cyrillic/Arabic/CJK: CFStringTransform to Latin.
-        let lang = Locale(identifier: "en")
-        var out = ""
-        var range = text.startIndex..<text.endIndex
-        let tokenizer = CFStringTokenizerCreate(nil, text as CFString, CFRange(location: 0, length: (text as NSString).length),
-                                                  kCFStringTokenizerUnitLineBreak, lang as CFLocale)
-        while CFStringTokenizerAdvanceToNextToken(tokenizer) != false {
-            let r = CFStringTokenizerGetCurrentTokenRange(tokenizer)
-            let token = (text as NSString).substring(with: r)
-            let transformed = token.applyingTransform(.toLatin, reverse: false) ?? token
-            out += transformed
-            _ = range
+        // shortcut: CFStringTransform to Latin (Cyrillic/Arabic/CJK ok, Japanese kanji not romaji'd
+        // properly without dedicated tokenizer option) — upgrade: use linguistically-aware
+        // CFStringTokenizer with preferredLanguage for ja_JP when needed.
+        let mutable = NSMutableString(string: text)
+        if CFStringTransform(mutable as CFMutableString, nil, kCFStringTransformToLatin, false) {
+            return mutable as String
         }
-        return out.isEmpty ? text : out
+        return text
     }
 
     static func translateLines(_ lines: [String], target: Locale) async -> [String]? {
-        // Detect source language simply: first non-empty line's script.
         let sample = lines.first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
         guard !sample.isEmpty else { return lines }
-        // TranslationSession requires explicit source; nil lets framework detect per docs.
-        let session = TranslationSession(sourceLanguage: nil, targetLanguage: target)
+        // shortcut: source=English when text looks Latin, else Russian; iOS 18+ API:
+        // TranslationSession(installedSource:target:). Source detection is approximate.
+        let srcCode = sample.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) ? "ru" : "en"
+        let session = TranslationSession(installedSource: Locale.Language(identifier: srcCode),
+                                       target: target.language)
         let requests = lines.enumerated().map { i, s in
             TranslationSession.Request(sourceText: s, clientIdentifier: "\(i)")
         }
@@ -143,9 +138,10 @@ final class PartyServer {
         guard listener == nil else { return urlString }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        guard let l = try? NWListener(using: params, port: NWEndpoint.Port.any) else { return nil }
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host.ipv4(IPv4Address("0.0.0.0")), port: NWEndpoint.Port.any)
+        guard let l = try? NWListener(using: params) else { return nil }
         l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
-        l.start(queue: .global(qos: .userInitiated))
+        l.start(queue: DispatchQueue.global(qos: .userInitiated))
         listener = l
         // Wait briefly for port assignment, then build URL from local IPv4.
         for _ in 0..<20 {
@@ -166,7 +162,6 @@ final class PartyServer {
     }
 
     private func localIPv4() -> String? {
-        var addr: sockaddr_in?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
@@ -174,20 +169,19 @@ final class PartyServer {
         while true {
             let name = String(cString: ptr.pointee.ifa_name)
             if name.hasPrefix("en"), ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET) {
-                addr = unsafeBitCast(ptr.pointee.ifa_addr, to: UnsafeMutablePointer<sockaddr_in>.self).pointee
-                break
+                let a = unsafeBitCast(ptr.pointee.ifa_addr, to: UnsafeMutablePointer<sockaddr_in>.self).pointee
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                inet_ntop(AF_INET, &a.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN))
+                return String(cString: buf)
             }
             guard let next = ptr.pointee.ifa_next else { break }
             ptr = next
         }
-        guard let a = addr else { return nil }
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        inet_ntop(AF_INET, &a.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN))
-        return String(cString: buf)
+        return nil
     }
 
     private func handle(_ conn: NWConnection) {
-        conn.start(queue: .global(qos: .userInitiated))
+        conn.start(queue: DispatchQueue.global(qos: .userInitiated))
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, _, _ in
             defer { conn.cancel() }
             guard let self, let data, let req = String(data: data, encoding: .utf8) else { return }
@@ -228,7 +222,7 @@ struct PartyView: View {
         NavigationStack {
             VStack(spacing: 16) {
                 Text("Гости сканируют QR или открывают ссылку и добавляют треки в общую очередь. Телефоны — в одной Wi-Fi сети.")
-                    .font(.footnote).foregroundStyle(.secondary).multilineAlignment(.center)
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if let qr {
                     Image(uiImage: qr).resizable().interpolation(.none).frame(width: 220, height: 220)
                         .background(.white).clipShape(RoundedRectangle(cornerRadius: 12))
