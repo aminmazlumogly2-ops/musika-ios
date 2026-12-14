@@ -237,7 +237,7 @@ struct FullPlayerView: View {
 
                 HStack(spacing: 12) {
                     Image(systemName: "speaker.wave.1.fill").foregroundStyle(.white.opacity(0.7)).font(.caption)
-                    Slider(value: Binding(get: { volume }, set: { volume = $0 }), in: 0...1).accentColor(.white)
+                    Slider(value: Binding(get: { volume }, set: { volume = $0; audio.volume = Float($0) }), in: 0...1).accentColor(.white)
                     Image(systemName: "speaker.wave.3.fill").foregroundStyle(.white.opacity(0.7)).font(.caption)
                 }
                 .padding(.horizontal, 28)

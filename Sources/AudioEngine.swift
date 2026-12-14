@@ -35,6 +35,11 @@ final class AudioEngine: NSObject, ObservableObject {
     @Published var errorMessage: String?
 
     private let player = AVPlayer()
+
+    /// Linked from the player volume slider (Views) via onChange.
+    var volume: Float = 0.7 {
+        didSet { player.volume = volume }
+    }
     private let eq = AVAudioUnitEQ(numberOfBands: 5)
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?

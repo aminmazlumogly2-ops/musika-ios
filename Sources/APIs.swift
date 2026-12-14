@@ -96,9 +96,35 @@ enum Catalog {
             let url: String; let kind: String?
         }
         let r: Feed = try await Net.get(url)
+        // Batch lookup by ids: fetches real durations/preview URLs so the
+        // resolver's ±3s reference is the true length (not a placeholder).
+        let ids = r.results.map(\.id).joined(separator: ",")
+        var details: [String: Track] = [:]
+        if let matched = try? await trackDetails(ids: ids) {
+            for t in matched { details[t.id] = t }
+        }
         return r.results.map { e in
-            Track(id: "it:\(e.id)", title: e.name, artist: e.artistName, album: nil,
-                  duration: 210, artworkURL: e.artworkUrl100, explicit: true)
+            let key = "it:\(e.id)"
+            if let d = details[key] { return d }
+            // duration 0 = unknown: resolver then scores by title/presence only
+            return Track(id: key, title: e.name, artist: e.artistName, album: nil,
+                         duration: 0, artworkURL: e.artworkUrl100, explicit: true)
+        }
+    }
+
+    /// Batch lookup (up to 200 ids per request) for full track metadata.
+    static func trackDetails(ids: String) async throws -> [Track] {
+        var c = URLComponents(string: "https://itunes.apple.com/lookup")!
+        c.queryItems = [URLQueryItem(name: "id", value: ids),
+                        URLQueryItem(name: "entity", value: "song")]
+        let r: ITunesResponse = try await Net.get(c.url!)
+        return r.results.compactMap { item -> Track? in
+            guard let id = item.trackId, let title = item.trackName, let artist = item.artistName else { return nil }
+            return Track(id: "it:\(id)", title: title, artist: artist, album: item.collectionName,
+                         duration: TimeInterval(item.trackTimeMillis ?? 0) / 1000.0,
+                         artworkURL: item.artworkUrl100,
+                         explicit: item.trackExplicitness == "explicit" || item.collectionExplicitness == "explicit",
+                         previewURL: item.previewUrl)
         }
     }
 }
@@ -211,7 +237,8 @@ enum StreamResolver {
 
     private static func score(_ item: InvSearchItem, ref: Int, userWantsBanned: Bool) -> Score {
         guard let len = item.lengthSeconds, len > 0 else { return .low }
-        let diff = abs(len - ref)
+        // ref <= 30 means catalog duration unknown: title filter only, no length reject
+        let diff = ref > 30 ? abs(len - ref) : 0
         if diff > 3 && ref > 30 { return .reject }           // strict ±3s anti-junk rule
         let t = (item.title ?? "").lowercased()
         if !userWantsBanned, bannedWords.contains(where: { t.contains($0) }) { return .reject }
