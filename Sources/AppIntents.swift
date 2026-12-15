@@ -32,7 +32,7 @@ struct PlayMusicIntent: AppIntent {
 struct AppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
-            intent: PlayMusicIntent(query: .init(title: "Запрос", value: "")),
+            intent: PlayMusicIntent(query: .init(title: "Запрос")),
             phrases: [
                 "Играть \(\.$query) в \(.applicationName)",
                 "Включи \(\.$query) в \(.applicationName)"
