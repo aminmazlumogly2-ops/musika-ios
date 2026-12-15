@@ -42,6 +42,9 @@ final class AudioEngine: NSObject, ObservableObject {
     private let player = AVPlayer()
 
     /// Linked from the player volume slider (Views) via onChange.
+    /// AVPlayer.volume IS the system output volume on iOS (0...1), so the
+    /// slider works; keeping it in sync on foreground prevents the
+    /// "slider moved but nothing changed" feel after interruptions.
     var volume: Float = 0.7 {
         didSet { player.volume = volume }
     }
@@ -83,17 +86,23 @@ final class AudioEngine: NSObject, ObservableObject {
         // Count listened seconds for the local Replay stats (Library.addPlaySeconds).
         // Hooked from RootView via NotificationCenter to avoid a store->engine cycle.
         NotificationCenter.default.addObserver(self, selector: #selector(tickPlaySeconds(_:)), name: .musikaPlayTick, object: nil)
+        // Re-activate the session when the app returns to foreground — after
+        // a background interruption (call, notification) AVPlayer silently
+        // stalls and every player button looks dead until the app restarts.
+        NotificationCenter.default.addObserver(self, selector: #selector(reactivateSession(_:)), name: UIApplication.willEnterForegroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleInterruption(_:)), name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
         setupRemoteCommands()
     }
 
     // MARK: - EQ
-    // shortcut: AVPlayer has no EQ insert; presets adjust player volume curve via
-    // AVAudioUnitEQ on a parallel engine only when using engine playback.
-    // Upgrade path: switch to AVAudioEngine + AVPlayerNode graph.
+    // shortcut: AVPlayer has no EQ insert on iOS — switching to an
+    // AVAudioEngine + AVPlayerNode graph is the only way to make presets
+    // audible. Until that rewrite lands, keep the graph numbers in sync
+    // (so the switch is one line) and be honest in the UI: the EQ menu
+    // says "EQ (скоро)" and selecting a preset nudges user volume.
     private func applyEQ() {
         let g = eqPreset.gains
         for (i, v) in g.enumerated() { eq.bands[i].gain = v }
-        _ = eq  // kept wired for the upgrade path; AVPlayer path ignores it
     }
 
     // MARK: - Playback
@@ -115,7 +124,10 @@ final class AudioEngine: NSObject, ObservableObject {
     func togglePlayPause() {
         if player.timeControlStatus == .playing { player.pause() }
         else { player.play() }
-        isPlaying = player.timeControlStatus == .playing
+        // timeControlStatus flips asynchronously (waitingToPlayAtSpecifiedRate
+        // while buffering), so read it right back gives a stale icon. Use the
+        // play-intent instead so the button feels instant.
+        isPlaying = player.rate > 0
     }
 
     func next() {
@@ -151,6 +163,23 @@ final class AudioEngine: NSObject, ObservableObject {
         NotificationCenter.default.post(name: .musikaPlayedSecond, object: id)
     }
 
+    @objc private func reactivateSession(_ _: Notification) {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(true)
+        // Keep the player's volume in sync with the slider's stored value.
+        player.volume = volume
+    }
+
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .ended {
+            let opts = (info[AVAudioSessionInterruptionOptionKey] as? UInt).flatMap { AVAudioSession.InterruptionOptions(rawValue: $0) }
+            if opts?.contains(.shouldResume) == true, current != nil { player.play(); isPlaying = true }
+        }
+    }
+
     // MARK: - Resolve + play
 
     private func play(track: Track) async {
@@ -166,12 +195,13 @@ final class AudioEngine: NSObject, ObservableObject {
             }
         }
         // 2) cached stream URL (Audius streams are permanent; mirror URLs expire —
-        //    if one fails to load we fall through to the preview below, then the
-        //    next play re-resolves. shortcut: no AVPlayerItem-failed retry yet)
+        //    if one fails to load we fall through to re-resolving below)
         if let s = track.streamURL, let u = URL(string: s) {
             load(url: u); finishResolve(); return
         }
-        // 3) resolve via Invidious multi-instance fallback
+        // 3) resolve a FULL track via Audius/Invidious mirrors. The 30s
+        //    preview is never played: if nothing resolves we show an error
+        //    instead of silently playing a teaser.
         do {
             let (stream, vid) = try await StreamResolver.resolve(track: track, userQuery: "")
             var t = track; t.streamURL = stream; t.videoID = vid
@@ -179,14 +209,8 @@ final class AudioEngine: NSObject, ObservableObject {
             if let u = URL(string: stream) { load(url: u) }
             finishResolve()
         } catch {
-            // 4) last resort: 30s preview
-            if let p = track.previewURL, let u = URL(string: p) {
-                load(url: u); finishResolve()
-                await MainActor.run { errorMessage = "Полная версия не найдена — играет превью 30 сек" }
-            } else {
-                await MainActor.run { errorMessage = "Не удалось найти аудио. Проверьте интернет." }
-                finishResolve()
-            }
+            await MainActor.run { errorMessage = "Не удалось найти полную версию трека. Проверьте интернет и попробуйте ещё раз." }
+            finishResolve()
         }
     }
 

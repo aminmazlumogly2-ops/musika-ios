@@ -233,6 +233,7 @@ struct BrowseView: View {
     @EnvironmentObject var library: LibraryStore
     @State private var chart: [Track] = []
     @State private var loading = true
+    @State private var chartError: String?
     @State private var concerts: [MBEvent] = []
 
     var body: some View {
@@ -276,7 +277,10 @@ struct BrowseView: View {
                     if loading {
                         HStack { ProgressView(); Text("Загружаем…").foregroundStyle(.secondary) }
                     } else if chart.isEmpty {
-                        Text("Нет данных. Проверьте интернет.").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(chartError ?? "Нет данных.").foregroundStyle(.secondary)
+                            Button("Повторить") { Task { await loadChart() } }
+                        }
                     } else {
                         ForEach(chart) { t in
                             TrackRow(track: t, isCurrent: t.id == audio.current?.id,
@@ -307,9 +311,16 @@ struct BrowseView: View {
     }
     private func loadChart() async {
         loading = true
-        if let c = try? await Catalog.chartSongs() {
-            await MainActor.run { chart = c; library.add(c); loading = false }
-        } else { loading = false }
+        chartError = nil
+        do {
+            let c = try await Catalog.chartSongs()
+            chart = c; library.add(c)
+        } catch {
+            // Surface the real failure instead of a blanket "no internet":
+            // the old RSS endpoint returned HTTP 503, which try? hid.
+            chartError = "Не загрузился чарт: \(error.localizedDescription)"
+        }
+        loading = false
     }
     private func play(_ list: [Track], _ t: Track) {
         library.add(list)
@@ -329,6 +340,8 @@ struct SearchView: View {
     @State private var results: [Track] = []
     @State private var searching = false
     @State private var task: Task<Void, Never>?
+    @State private var suggestions: [String] = []
+    @State private var showSuggestions = false
 
     var body: some View {
         NavigationStack {
@@ -340,8 +353,27 @@ struct SearchView: View {
                 } else if searching && results.isEmpty {
                     VStack(spacing: 12) { ProgressView(); Text("Ищем…").foregroundStyle(.secondary) }
                 } else if results.isEmpty {
-                    ContentUnavailableView("Ничего не найдено", systemImage: "magnifyingglass",
-                                           description: Text("Попробуйте другое название"))
+                    if showSuggestions && !suggestions.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Возможно, вы имели в виду").font(.headline)
+                            ForEach(suggestions, id: \.self) { s in
+                                Button { query = s } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                                        Text(s).foregroundStyle(.primary).lineLimit(1)
+                                        Spacer()
+                                    }
+                                    .padding(.vertical, 6)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding()
+                    } else {
+                        ContentUnavailableView("Ничего не найдено", systemImage: "magnifyingglass",
+                                               description: Text("Попробуйте другое название"))
+                    }
                 } else {
                     List(results) { t in
                         TrackRow(track: t, isCurrent: t.id == audio.current?.id,
@@ -353,6 +385,11 @@ struct SearchView: View {
                     .listStyle(.plain)
                 }
             }
+            .searchSuggestions {
+                ForEach(suggestions, id: \.self) { s in
+                    Label(s, systemImage: "magnifyingglass").searchSuggestion(s)
+                }
+            }
             .navigationTitle("Поиск")
             .searchable(text: $query, prompt: "Треки и исполнители")
             .onChange(of: query) { _, q in scheduleSearch(q) }
@@ -362,14 +399,24 @@ struct SearchView: View {
     private func scheduleSearch(_ q: String) {
         task?.cancel()
         let trimmed = q.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { results = []; searching = false; return }
+        guard !trimmed.isEmpty else { results = []; searching = false; suggestions = []; showSuggestions = false; return }
         searching = true
         task = Task {
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
+            // Spotify-style: as-you-type suggestions first (RU + US hits),
+            // then the full playable result list. If the direct search
+            // finds nothing, the suggestions become tap targets instead
+            // of a dead "ничего не найдено" screen.
+            async let sug = Catalog.suggest(query: trimmed)
             let found = (try? await Catalog.searchSongs(query: trimmed)) ?? []
+            let s = await sug
             guard !Task.isCancelled else { return }
-            await MainActor.run { results = found; searching = false; library.add(found) }
+            await MainActor.run {
+                suggestions = s
+                showSuggestions = found.isEmpty && !s.isEmpty
+                results = found; searching = false; library.add(found)
+            }
         }
     }
 

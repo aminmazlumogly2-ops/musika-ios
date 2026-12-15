@@ -132,10 +132,16 @@ struct MiniPlayerView: View {
                 Spacer()
                 Button { audio.togglePlayPause() } label: {
                     Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill").font(.title3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 Button { audio.next() } label: {
                     Image(systemName: "forward.fill").font(.title3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             .background(.ultraThinMaterial)
@@ -250,6 +256,7 @@ struct FullPlayerView: View {
                             .background(.ultraThinMaterial).clipShape(Capsule())
                     }
                     Menu {
+                        Text("EQ пока недоступен на AVPlayer (нужен AVAudioEngine) — скоро.")
                         ForEach(EQPreset.allCases, id: \.self) { p in
                             Button { audio.eqPreset = p } label: {
                                 HStack { Text(p.rawValue); if audio.eqPreset == p { Image(systemName: "checkmark") } }

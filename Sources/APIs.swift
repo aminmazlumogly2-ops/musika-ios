@@ -48,14 +48,18 @@ private struct ITunesItem: Decodable {
 }
 
 enum Catalog {
-    static func searchSongs(query: String, limit: Int = 40) async throws -> [Track] {
+    static func searchSongs(query: String, limit: Int = 40, country: String? = nil) async throws -> [Track] {
         var c = URLComponents(string: "https://itunes.apple.com/search")!
-        c.queryItems = [
+        var items: [URLQueryItem] = [
             URLQueryItem(name: "term", value: query),
             URLQueryItem(name: "media", value: "music"),
             URLQueryItem(name: "entity", value: "song"),
             URLQueryItem(name: "limit", value: "\(limit)"),
         ]
+        // country= selects the storefront: "ru" finds tracks the default
+        // (US) storefront doesn't carry, and vice versa for US-only hits.
+        if let country { items.append(URLQueryItem(name: "country", value: country)) }
+        c.queryItems = items
         let r: ITunesResponse = try await Net.get(c.url!)
         return r.results.compactMap { item -> Track? in
             guard let id = item.trackId, let title = item.trackName, let artist = item.artistName else { return nil }
@@ -88,27 +92,40 @@ enum Catalog {
     }
 
     static func chartSongs(limit: Int = 30) async throws -> [Track] {
-        // US Top Songs RSS — stable public endpoint
-        let url = URL(string: "https://rss.itunes.apple.com/api/v1/us/apple-music/top-songs/\(limit)/explicit.json")!
-        struct Feed: Decodable { let results: [Entry] }
-        struct Entry: Decodable {
-            let id: String; let name: String; let artistName: String; let artworkUrl100: String
-            let url: String; let kind: String?
+        // Deezer public chart (verified live 2026-12-15; the old Apple RSS
+        // top-songs endpoint now answers 503). Deezer carries real durations
+        // and artwork; its "preview" is deliberately NOT stored as a
+        // previewURL fallback — the player only ever plays full tracks.
+        struct DzResp: Decodable { let data: [DzTrack] }
+        struct DzTrack: Decodable {
+            let id: Int; let title: String; let duration: Int?
+            let artist: DzArtist; let album: DzAlbum?
+            struct DzArtist: Decodable { let id: Int?; let name: String }
+            struct DzAlbum: Decodable { let cover_big: String? }
         }
-        let r: Feed = try await Net.get(url)
-        // Batch lookup by ids: fetches real durations/preview URLs so the
-        // resolver's ±3s reference is the true length (not a placeholder).
-        let ids = r.results.map(\.id).joined(separator: ",")
-        var details: [String: Track] = [:]
-        if let matched = try? await trackDetails(ids: ids) {
-            for t in matched { details[t.id] = t }
+        var c = URLComponents(string: "https://api.deezer.com/chart")!
+        c.queryItems = [URLQueryItem(name: "limit", value: "\(limit)")]
+        let r: DzResp = try await Net.get(c.url!)
+        return r.data.map { d in
+            Track(id: "dz:\(d.id)", title: d.title, artist: d.artist.name,
+                  album: nil, duration: TimeInterval(d.duration ?? 0),
+                  artworkURL: d.album?.cover_big, explicit: false)
         }
-        return r.results.map { e in
-            let key = "it:\(e.id)"
-            if let d = details[key] { return d }
-            // duration 0 = unknown: resolver then scores by title/presence only
-            return Track(id: key, title: e.name, artist: e.artistName, album: nil,
-                         duration: 0, artworkURL: e.artworkUrl100, explicit: true)
+    }
+
+    /// Search suggestions for the search field: iTunes Search API
+    /// searchSuggestionsAutocomplete-style RU + US hits (Spotify-style
+    /// "variants as you type"), RU first because the US storefront alone
+    /// misses many tracks.
+    static func suggest(query: String) async -> [String] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 1 else { return [] }
+        async let a = try? searchSongs(query: q, limit: 8, country: "ru")
+        async let b = try? searchSongs(query: q, limit: 8)
+        var seen = Set<String>()
+        return ((a ?? []) + (b ?? [])).compactMap { t -> String? in
+            let s = "\(t.artist) — \(t.title)"
+            return seen.insert(s.lowercased()).inserted ? s : nil
         }
     }
 
@@ -265,7 +282,7 @@ enum StreamResolver {
         let stored = (UserDefaults.standard.stringArray(forKey: "musika.instances") ?? [])
             .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "") }
             .filter { !$0.isEmpty }
-        return stored.isEmpty ? ["yt.chocolatemoo53.com", "inv.nadeko.net", "invidious.nerdvpn.de"] : stored
+        return stored.isEmpty ? ["yt.chocolatemoo53.com", "inv.nadeko.net", "invidious.nerdvpn.de", "yewtu.be"] : stored
     }
 
     static let bannedWords = ["slowed", "reverb", "nightcore", "karaoke", "instrumental",
@@ -287,17 +304,21 @@ enum StreamResolver {
         }
 
         // 2) Mirror walk: strict pass, then relaxed pass over all mirrors.
+        //    Search query must say "official audio" explicitly — a bare
+        //    "artist title" query returns lyrics/live videos first on many
+        //    mirrors, which then slip through when the duration is unknown.
         var lastError: Error = URLError(.unknown)
         for tolerance in [3, 15] {
             for host in instances {
                 do {
-                    let candidates = try await search(host: host, query: query)
-                    let scored = candidates
-                        .map { (item: $0, score: score($0, ref: ref, userWantsBanned: userWantsBanned, tolerance: tolerance)) }
-                        .filter { $0.score != .reject }
-                        .sorted { $0.score.rank > $1.score.rank }
-                    for cand in scored.prefix(3) {
-                        guard let vid = cand.item.videoId else { continue }
+                    let byTitle = try await search(host: host, query: query)
+                    let byAudio = (try? await search(host: host, query: query + " official audio")) ?? []
+                    let scored = searchRanking(all: byTitle + byAudio,
+                                               track: track, ref: ref,
+                                               userWantsBanned: userWantsBanned,
+                                               tolerance: tolerance)
+                    for cand in scored.prefix(4) {
+                        guard let vid = cand.videoId else { continue }
                         if let url = try? await audioURL(host: host, videoID: vid) {
                             return (url, vid)
                         }
@@ -347,20 +368,49 @@ enum StreamResolver {
         return "https://discoveryprovider.audius.co/v1/tracks/\(id)/stream?app_name=MusikaPlayer"
     }
 
-    private enum Score { case reject, low, ok, perfect
-        var rank: Int { switch self { case .reject: -1; case .low: 0; case .ok: 1; case .perfect: 2 } }
-    }
-
-    private static func score(_ item: InvSearchItem, ref: Int, userWantsBanned: Bool, tolerance: Int = 3) -> Score {
-        guard let len = item.lengthSeconds, len > 0 else { return .low }
-        // ref <= 30 means catalog duration unknown: title filter only, no length reject
+    // Ranking for mirror candidates. A candidate must look like the same
+    // song: title contains the track title (or a big chunk of it) and the
+    // channel matches the artist when the artist name is distinctive.
+    // Priority: official-audio channel > exact duration (±3s) > any
+    // other title match with plausible duration.
+    private static func searchRanking(all: [InvSearchItem], track: Track, ref: Int,
+                                      userWantsBanned: Bool, tolerance: Int) -> [InvSearchItem] {
+        let wantTitle = track.title.lowercased().trimmingCharacters(in: .whitespaces)
+        let wantArtist = track.artist.lowercased().trimmingCharacters(in: .whitespaces)
         let known = ref > 30
-        let diff = known ? abs(len - ref) : 0
-        if known && diff > tolerance { return .reject }      // strict ±3s pass, then relaxed ±15s
-        let t = (item.title ?? "").lowercased()
-        if !userWantsBanned, bannedWords.contains(where: { t.contains($0) }) { return .reject }
-        if !known { return .ok }
-        return diff <= 3 ? .perfect : .ok
+        struct Scored { let item: InvSearchItem; let pts: Int }
+        var seen = Set<String>()
+        var out: [Scored] = []
+        for item in all {
+            guard let vid = item.videoId, seen.insert(vid).inserted else { continue }
+            let t = (item.title ?? "").lowercased()
+            if !userWantsBanned, bannedWords.contains(where: { t.contains($0) }) { continue }
+            // Title must reference the song. Short tracks ("Love") need the
+            // artist too, otherwise every "love" video matches.
+            let titleHit = t.contains(wantTitle)
+                || (wantTitle.count > 8 && t.split(separator: " ").prefix(3).map(String.init).joined(separator: " ").contains(wantTitle.prefix(8)))
+            guard titleHit else { continue }
+            let channel = (item.author ?? "").lowercased()
+            var pts = 0
+            if channel.contains(wantArtist) { pts += 40 }
+            if t.contains("official audio") { pts += 25 }
+            if t.contains("official lyric") || t.contains("lyric video") { pts += 5 }
+            if t.contains("official") { pts += 15 }
+            if let len = item.lengthSeconds, len > 0 {
+                if known {
+                    let diff = abs(len - ref)
+                    if diff > tolerance { continue }
+                    pts += diff <= 3 ? 30 : 10
+                } else {
+                    // unknown reference duration (Deezer chart etc.): trust
+                    // the official-audio markers, distrust lyric/live uploader
+                    // channels that usually upload 30s previews.
+                    pts += (t.contains("official audio") ? 20 : 0)
+                }
+            }
+            out.append(Scored(item: item, pts: pts))
+        }
+        return out.sorted { $0.pts > $1.pts }.map(\.item)
     }
 
     private static func search(host: String, query: String) async throws -> [InvSearchItem] {
