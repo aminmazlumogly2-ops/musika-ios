@@ -52,7 +52,7 @@ extension UIImage {
     func averageColor() -> UIColor? {
         guard let cg = cgImage?.cropping(to: CGRect(x: 0, y: 0, width: min(size.width, 40), height: min(size.height, 40))) else { return nil }
         var px = [UInt8](repeating: 0, count: 4)
-        let ctx = CGContext(data: &px, bitsPerComponent: 8, bytesPerRow: 4, width: 1, height: 1, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         ctx?.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         return UIColor(red: CGFloat(px[0]) / 255, green: CGFloat(px[1]) / 255, blue: CGFloat(px[2]) / 255, alpha: 1)
     }

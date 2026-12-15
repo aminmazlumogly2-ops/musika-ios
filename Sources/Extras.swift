@@ -138,7 +138,9 @@ final class PartyServer {
         guard listener == nil else { return urlString }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host.ipv4(IPv4Address("0.0.0.0")), port: NWEndpoint.Port.any)
+        if let ip = IPv4Address("0.0.0.0") {
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host.ipv4(ip), port: NWEndpoint.Port.any)
+        }
         guard let l = try? NWListener(using: params) else { return nil }
         l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
         l.start(queue: DispatchQueue.global(qos: .userInitiated))
@@ -169,7 +171,7 @@ final class PartyServer {
         while true {
             let name = String(cString: ptr.pointee.ifa_name)
             if name.hasPrefix("en"), ptr.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET) {
-                let a = unsafeBitCast(ptr.pointee.ifa_addr, to: UnsafeMutablePointer<sockaddr_in>.self).pointee
+                var a = unsafeBitCast(ptr.pointee.ifa_addr, to: UnsafeMutablePointer<sockaddr_in>.self).pointee
                 var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                 inet_ntop(AF_INET, &a.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN))
                 return String(cString: buf)
